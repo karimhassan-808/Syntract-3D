@@ -247,6 +247,34 @@ def add_cell_body_blobs(volume, n_blobs, intensity_scale, radius_range_vox,
     return np.clip(volume, 0.0, None)
 
 
+def _sample_streamline_fraction(rng, fraction_range):
+    """Sample a log-uniform streamline fraction in ``fraction_range``."""
+    lo, hi = (float(v) for v in fraction_range)
+    if hi < lo:
+        lo, hi = hi, lo
+    lo = min(max(lo, 0.0), 1.0)
+    hi = min(max(hi, 0.0), 1.0)
+    if hi <= 0.0:
+        return 0.0
+    if lo <= 0.0:
+        return float(rng.uniform(lo, hi))
+    return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+
+
+def _subset_streamline_list(items, fraction, rng):
+    """Return a seeded random subset, keeping at least one when non-empty."""
+    n_items = len(items)
+    if n_items == 0 or fraction >= 1.0:
+        return list(items)
+    if fraction <= 0.0:
+        return []
+    n_keep = max(1, int(round(n_items * fraction)))
+    if n_keep >= n_items:
+        return list(items)
+    indices = np.sort(rng.choice(n_items, size=n_keep, replace=False))
+    return [items[int(i)] for i in indices]
+
+
 def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
                                        slice_range=None, orientation='coronal',
                                        white_mask_path=None, contrast_method='clahe',
@@ -553,37 +581,13 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     full_streamlines_voxel = streamlines_voxel
     mask_streamlines_voxel = None
 
-    def _sample_fraction(rng, fraction_range):
-        lo, hi = (float(v) for v in fraction_range)
-        if hi < lo:
-            lo, hi = hi, lo
-        lo = min(max(lo, 0.0), 1.0)
-        hi = min(max(hi, 0.0), 1.0)
-        if hi <= 0.0:
-            return 0.0
-        if lo <= 0.0:
-            return float(rng.uniform(lo, hi))
-        return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
-
-    def _subset_streamlines(items, fraction, rng):
-        n_items = len(items)
-        if n_items == 0 or fraction >= 1.0:
-            return list(items)
-        if fraction <= 0.0:
-            return []
-        n_keep = max(1, int(round(n_items * fraction)))
-        if n_keep >= n_items:
-            return list(items)
-        indices = np.sort(rng.choice(n_items, size=n_keep, replace=False))
-        return [items[int(i)] for i in indices]
-
     if fiber_fraction_range is not None:
         a3_rng = np.random.default_rng(
             None if random_state is None else int(random_state) + 839
         )
-        a3_fraction = _sample_fraction(a3_rng, fiber_fraction_range)
+        a3_fraction = _sample_streamline_fraction(a3_rng, fiber_fraction_range)
         before_a3 = len(streamlines_voxel)
-        streamlines_voxel = _subset_streamlines(streamlines_voxel, a3_fraction, a3_rng)
+        streamlines_voxel = _subset_streamline_list(streamlines_voxel, a3_fraction, a3_rng)
         full_streamlines_voxel = list(streamlines_voxel)
         _vprint(
             f"  A3 fiber fraction {a3_fraction:.3f}: "
@@ -599,8 +603,8 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
         a4_rng = np.random.default_rng(
             None if random_state is None else int(random_state) + 941
         )
-        a4_fraction = _sample_fraction(a4_rng, visible_fiber_fraction_range)
-        streamlines_voxel = _subset_streamlines(
+        a4_fraction = _sample_streamline_fraction(a4_rng, visible_fiber_fraction_range)
+        streamlines_voxel = _subset_streamline_list(
             full_streamlines_voxel, a4_fraction, a4_rng
         )
         mask_streamlines_voxel = full_streamlines_voxel
