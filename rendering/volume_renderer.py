@@ -277,6 +277,11 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
                                        cell_blob_count=60,
                                        cell_blob_intensity=0.3,
                                        cell_blob_radius_range=(1.5, 4.0),
+                                       enable_injection_blobs=False,
+                                       injection_blob_prob=0.3,
+                                       injection_blob_count_range=(1, 3),
+                                       injection_blob_radius_range_frac=(0.08, 0.20),
+                                       injection_blob_intensity_range=(0.6, 1.2),
                                        enable_tissue_artifacts=False,
                                        enable_granular_noise=False,
                                        enable_speckle_noise=False,
@@ -373,6 +378,18 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     background_max_intensity : float, optional
         Cap tissue/background before fiber composition. This prevents bright
         white-matter blocks from outshining streamlines.
+    enable_injection_blobs : bool
+        Add smooth bright injection-site blobs to the tissue IMAGE before fiber
+        rendering (default: False). Never touches the fiber mask.
+    injection_blob_prob : float
+        Per-patch probability of adding injection-site blobs (default: 0.3).
+    injection_blob_count_range : tuple[int, int]
+        Inclusive range for the number of blobs per patch (default: (1, 3)).
+    injection_blob_radius_range_frac : tuple[float, float]
+        Blob radius range as a fraction of min(volume.shape) (default: (0.08, 0.20)).
+    injection_blob_intensity_range : tuple[float, float]
+        Blob amplitude range relative to the volume's 99th percentile
+        (default: (0.6, 1.2)).
     tissue_threshold : float
         Minimum tissue intensity for streamline rendering (default: 2.0)
     min_bundle_size : int, optional
@@ -580,6 +597,33 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
         output_volume = add_cell_body_blobs(
             output_volume, cell_blob_count, cell_blob_intensity,
             cell_blob_radius_range, blob_rng,
+        )
+
+    # Injection-site blobs: a smooth bright blob drawn on the IMAGE only, before
+    # fibers are rendered. Because it precedes fiber rendering it needs no
+    # fiber-mask exclusion, and the later Poisson/banding/speckle acts on it too.
+    # It never touches the mask accumulator. Seeded from the patch seed with a
+    # unique offset so enabling it cannot perturb any other random stream.
+    if enable_injection_blobs:
+        try:
+            from rendering.volume_artifact_augmentation import add_injection_site_blobs
+        except ImportError:
+            from volume_artifact_augmentation import add_injection_site_blobs
+
+        injection_seed = None if random_state is None else int(random_state) + 631
+        _vprint(
+            f"  Injecting image-only injection-site blobs "
+            f"(p={injection_blob_prob}, count={injection_blob_count_range}, "
+            f"radius_frac={injection_blob_radius_range_frac}, "
+            f"intensity={injection_blob_intensity_range})..."
+        )
+        output_volume = add_injection_site_blobs(
+            output_volume,
+            probability=injection_blob_prob,
+            count_range=injection_blob_count_range,
+            radius_range_frac=injection_blob_radius_range_frac,
+            intensity_range=injection_blob_intensity_range,
+            random_state=injection_seed,
         )
 
     # ==================================================================
@@ -1161,6 +1205,18 @@ if __name__ == '__main__':
     parser.add_argument('--speckle_noise_strength', type=float, default=0.35)
     parser.add_argument('--speckle_noise_density', type=float, default=0.0012)
     parser.add_argument('--speckle_noise_sigma', type=float, default=0.35)
+    parser.add_argument('--enable_injection_blobs', action='store_true',
+                        help='Add smooth bright injection-site blobs to the image only')
+    parser.add_argument('--injection_blob_prob', type=float, default=0.3,
+                        help='Per-patch probability of adding injection-site blobs (default: 0.3)')
+    parser.add_argument('--injection_blob_count_range', type=int, nargs=2, default=[1, 3],
+                        metavar=('LO', 'HI'), help='Inclusive blob count range (default: 1 3)')
+    parser.add_argument('--injection_blob_radius_range_frac', type=float, nargs=2,
+                        default=[0.08, 0.20], metavar=('LO', 'HI'),
+                        help='Blob radius as a fraction of min(volume.shape) (default: 0.08 0.20)')
+    parser.add_argument('--injection_blob_intensity_range', type=float, nargs=2,
+                        default=[0.6, 1.2], metavar=('LO', 'HI'),
+                        help='Blob amplitude relative to the 99th percentile (default: 0.6 1.2)')
     parser.add_argument('--fiber_intensity_min', type=float, default=15.0)
     parser.add_argument('--fiber_intensity_max', type=float, default=25.0)
     parser.add_argument('--fiber_max_boost', type=float, default=None)
@@ -1210,6 +1266,11 @@ if __name__ == '__main__':
         speckle_noise_strength=args.speckle_noise_strength,
         speckle_noise_density=args.speckle_noise_density,
         speckle_noise_sigma=args.speckle_noise_sigma,
+        enable_injection_blobs=args.enable_injection_blobs,
+        injection_blob_prob=args.injection_blob_prob,
+        injection_blob_count_range=tuple(args.injection_blob_count_range),
+        injection_blob_radius_range_frac=tuple(args.injection_blob_radius_range_frac),
+        injection_blob_intensity_range=tuple(args.injection_blob_intensity_range),
         fiber_intensity_min=args.fiber_intensity_min,
         fiber_intensity_max=args.fiber_intensity_max,
         fiber_max_boost=args.fiber_max_boost,

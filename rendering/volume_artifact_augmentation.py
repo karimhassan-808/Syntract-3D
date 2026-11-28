@@ -336,6 +336,80 @@ def apply_dash_noise(
     return _restore_range(augmented, lo, hi, original)
 
 
+def add_injection_site_blobs(
+    volume: np.ndarray,
+    probability: float = 0.3,
+    count_range=(1, 3),
+    radius_range_frac=(0.08, 0.20),
+    intensity_range=(0.6, 1.2),
+    random_state: Optional[int] = None,
+) -> np.ndarray:
+    """Add smooth bright injection-site blobs to the tissue IMAGE only.
+
+    In the 2D pipeline an injection site is a coloured blob drawn on the image.
+    In grayscale 3D there is no colour cue, so this ports ONLY the smooth bright
+    blob — never radiating streamlines, which would look like fibers with an
+    empty mask.
+
+    Fires at most once per patch with ``probability``. Blob radii are a fraction
+    of ``min(volume.shape)`` and amplitudes are relative to the 99th percentile
+    of the volume, so the effect is scale-independent. Image-only; never touches
+    the mask accumulator. NumPy-only.
+    """
+    arr = np.asarray(volume, dtype=np.float32)
+    probability = float(probability)
+    if probability <= 0.0:
+        return arr
+
+    rng = np.random.default_rng(random_state)
+    if rng.random() >= probability:
+        return arr
+
+    count_low, count_high = (int(v) for v in count_range)
+    if count_high < count_low:
+        count_low, count_high = count_high, count_low
+    frac_low, frac_high = (float(v) for v in radius_range_frac)
+    if frac_high < frac_low:
+        frac_low, frac_high = frac_high, frac_low
+    intensity_low, intensity_high = (float(v) for v in intensity_range)
+    if intensity_high < intensity_low:
+        intensity_low, intensity_high = intensity_high, intensity_low
+
+    out = arr.copy()
+    shape = out.shape
+    if len(shape) != 3:
+        raise ValueError(f"add_injection_site_blobs expects a 3D volume, got shape {shape}")
+
+    base = float(np.percentile(out, 99))
+    if base <= 0.0:
+        base = float(np.max(out)) if float(np.max(out)) > 0.0 else 1.0
+
+    min_dim = float(min(shape))
+    n_blobs = int(rng.integers(count_low, count_high + 1))
+    for _ in range(max(1, n_blobs)):
+        radius = rng.uniform(frac_low, frac_high) * min_dim
+        if radius <= 0.0:
+            continue
+        cx = float(rng.uniform(0.0, shape[0] - 1))
+        cy = float(rng.uniform(0.0, shape[1] - 1))
+        cz = float(rng.uniform(0.0, shape[2] - 1))
+        amplitude = rng.uniform(intensity_low, intensity_high) * base
+
+        reach = int(np.ceil(3.0 * radius))
+        x0, x1 = max(0, int(cx) - reach), min(shape[0], int(cx) + reach + 1)
+        y0, y1 = max(0, int(cy) - reach), min(shape[1], int(cy) + reach + 1)
+        z0, z1 = max(0, int(cz) - reach), min(shape[2], int(cz) + reach + 1)
+        if x1 <= x0 or y1 <= y0 or z1 <= z0:
+            continue
+
+        xx, yy, zz = np.mgrid[x0:x1, y0:y1, z0:z1]
+        d2 = (xx - cx) ** 2 + (yy - cy) ** 2 + (zz - cz) ** 2
+        gaussian = np.exp(-d2 / (2.0 * radius * radius)).astype(np.float32)
+        out[x0:x1, y0:y1, z0:z1] += amplitude * gaussian
+
+    return np.clip(out, 0.0, None).astype(np.float32, copy=False)
+
+
 def apply_image_only_augmentations(
     volume: np.ndarray,
     enable_tissue_artifacts: bool = False,
