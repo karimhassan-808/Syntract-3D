@@ -1,0 +1,108 @@
+{
+  "ranges": {
+    "poisson_gain": {
+      "low": 60.0,
+      "high": 120.0,
+      "log": true,
+      "floor": 20.0,
+      "ceil": 400.0
+    },
+    "banding_strength": {
+      "low": 0.20,
+      "high": 0.50,
+      "floor": 0.0,
+      "ceil": 1.0
+    },
+    "granular_noise_strength": {
+      "low": 1.0,
+      "high": 2.0,
+      "floor": 0.0,
+      "ceil": 3.0
+    },
+    "gamma": {
+      "low": 1.9,
+      "high": 2.6,
+      "floor": 1.0,
+      "ceil": 4.0
+    },
+    "texture_intensity": {
+      "low": 0.010,
+      "high": 0.030,
+      "floor": 0.0,
+      "ceil": 0.1
+    },
+    "texture_sigma": {
+      "low": 5.0,
+      "high": 12.0,
+      "floor": 1.0,
+      "ceil": 30.0
+    },
+    "cell_blob_count": {
+      "low": 120,
+      "high": 280,
+      "integer": true,
+      "floor": 0,
+      "ceil": 600
+    },
+    "cell_blob_intensity": {
+      "low": 0.35,
+      "high": 0.70,
+      "floor": 0.0,
+      "ceil": 1.5
+    },
+    "cell_blob_radius_min": {
+      "low": 2.5,
+      "high": 3.5,
+      "floor": 0.1,
+      "ceil": 20.0
+    },
+    "cell_blob_radius_max": {
+      "low": 6.0,
+      "high": 10.0,
+      "floor": 0.1,
+      "ceil": 30.0
+    },
+    "injection_blob_prob": {
+      "low": 0.2,
+      "high": 0.5,
+      "floor": 0.0,
+      "ceil": 1.0
+    },
+    "fiber_intensity_min": {
+      "low": 6.0,
+      "high": 7.5,
+      "floor": 6.0,
+      "ceil": 20.0
+    },
+    "fiber_intensity_max": {
+      "low": 9.0,
+      "high": 11.0,
+      "floor": 9.0,
+      "ceil": 30.0
+    },
+    "fiber_brightness_variation": {
+      "low": 0.40,
+      "high": 0.55,
+      "floor": 0.40,
+      "ceil": 1.0
+    },
+    "fiber_segment_brightness_variation": {
+      "low": 0.20,
+      "high": 0.30,
+      "floor": 0.20,
+      "ceil": 1.0
+    },
+    "fiber_opacity": {
+      "low": 0.72,
+      "high": 0.85,
+      "floor": 0.72,
+      "ceil": 1.0
+    },
+    "fiber_target_intensity": {
+      "low": 25.0,
+      "high": 32.0,
+      "floor": 25.0,
+      "ceil": 60.0
+    }
+  }
+}

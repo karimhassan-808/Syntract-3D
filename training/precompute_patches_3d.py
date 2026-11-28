@@ -20,15 +20,34 @@ Then train with:
 """
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
+
+import numpy as np
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from batch_processing import process_patches_inmemory  # type: ignore
+
+try:
+    from rendering.domain_randomization import (
+        apply_overrides,
+        load_ranges,
+        sample_render_overrides,
+    )
+except ImportError:  # standalone-script fallback
+    from domain_randomization import (  # type: ignore
+        apply_overrides,
+        load_ranges,
+        sample_render_overrides,
+    )
+
+# Unique seed offset for the A2 per-patch domain-randomization stream.
+DOMAIN_RANDOMIZATION_SEED_OFFSET = 733
 
 
 def get_create_3d_fn():
@@ -100,6 +119,9 @@ def render_trk(
     temp_dir_base: str,
     fiber_smoothing_sigma_range=None,
     mask_smoothing_sigma_range=None,
+    domain_ranges=None,
+    randomization_strength: float = 1.0,
+    randomization_p_extreme: float = 0.1,
 ):
     target_dir = output_dir / trk_path.stem
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -171,7 +193,21 @@ def render_trk(
         if out_path.exists() and mask_path.exists():
             continue
 
-        create_3d(
+        # A2: sample this patch's render-knob overrides from a dedicated seeded
+        # stream (existing per-patch seed + a unique offset). Empty when off.
+        domain_overrides = {}
+        if domain_ranges is not None:
+            dr_rng = np.random.default_rng(
+                1000 + _patch_idx + DOMAIN_RANDOMIZATION_SEED_OFFSET
+            )
+            domain_overrides = sample_render_overrides(
+                domain_ranges,
+                dr_rng,
+                strength=randomization_strength,
+                p_extreme=randomization_p_extreme,
+            )
+
+        render_kwargs = dict(
             nifti_file=str(nii_path),
             trk_file=str(trk_path_out),
             output_file=str(out_path),
@@ -222,6 +258,16 @@ def render_trk(
             soft_mask=soft_mask,
             use_gpu=use_gpu,
         )
+        render_kwargs = apply_overrides(render_kwargs, domain_overrides)
+        create_3d(**render_kwargs)
+
+        if domain_overrides:
+            # Sidecar next to the patch. The dataset globs only *_3d.nii.gz and
+            # *_3d_mask.nii.gz, so a *_3d_params.json file is never picked up.
+            sidecar_path = target_dir / f"{patch_base}_3d_params.json"
+            with open(sidecar_path, "w", encoding="utf-8") as handle:
+                json.dump(domain_overrides, handle, indent=2, sort_keys=True)
+                handle.write("\n")
 
 
 def main():
@@ -333,6 +379,15 @@ def main():
     parser.add_argument("--mask_binary_threshold", type=float, default=0.01,
                         help="Normalized mask threshold. Higher makes masks thinner (default: 0.01)")
     parser.add_argument("--no_gpu", action="store_true", help="Force CPU rendering even if CUDA is available")
+    parser.add_argument("--randomize_domain", action="store_true", default=False,
+                        help="Per-patch randomise existing render knobs (A2, default off)")
+    parser.add_argument("--randomization_config", default=None,
+                        help="JSON overrides for the domain-randomization ranges "
+                             "(see configs/domain_randomization.example.json)")
+    parser.add_argument("--randomization_strength", type=float, default=1.0,
+                        help="0=off, 1=nominal ranges, >1 widens around the centre (default: 1.0)")
+    parser.add_argument("--randomization_p_extreme", type=float, default=0.1,
+                        help="Probability a knob is drawn from a 2x widened range (default: 0.1)")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -367,6 +422,8 @@ def main():
         print(f"Could not precompute target dimensions ({exc}); falling back to pipeline default.")
 
     cell_blob_radius_range = (args.cell_blob_radius_min, args.cell_blob_radius_max)
+
+    domain_ranges = load_ranges(args.randomization_config) if args.randomize_domain else None
 
     for idx, trk_path in enumerate(trk_paths, start=1):
         print(f"[{idx}/{len(trk_paths)}] Processing {trk_path.name}", flush=True)
@@ -430,6 +487,9 @@ def main():
             temp_dir_base=fast_tmp,
             fiber_smoothing_sigma_range=args.fiber_smoothing_sigma_range,
             mask_smoothing_sigma_range=args.mask_smoothing_sigma_range,
+            domain_ranges=domain_ranges,
+            randomization_strength=args.randomization_strength,
+            randomization_p_extreme=args.randomization_p_extreme,
         )
         rendered = len(list((output_dir / trk_path.stem).glob("*_3d.nii.gz")))
         total = len(list(output_dir.rglob("*_3d.nii.gz")))
