@@ -257,6 +257,9 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
                                        fiber_smoothing_sigma=0.0,
                                        fiber_antialias=False,
                                        min_streamlines_rendered=None,
+                                       fiber_fraction_range=None,
+                                       label_decoupling=False,
+                                       visible_fiber_fraction_range=None,
                                        fiber_brightness_variation=0.35,
                                        fiber_segment_brightness_variation=0.15,
                                        fiber_render_mode='additive',
@@ -356,6 +359,18 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     min_streamlines_rendered : int, optional
         If set, randomly render at most this many streamlines. Dense local
         bundles can otherwise merge into a solid block.
+    fiber_fraction_range : tuple[float, float], optional
+        A3: per-patch log-uniform fraction range. A random subset of the
+        patch's streamlines is used for BOTH image and mask. ``None`` (default)
+        uses all streamlines, exactly as before.
+    label_decoupling : bool
+        A4 (EXPERIMENTAL): render only a random subset of streamlines into the
+        image while building the mask from the full set. Can raise false
+        positives, so judge it with real-region metrics, not synthetic Dice.
+        Default: False.
+    visible_fiber_fraction_range : tuple[float, float], optional
+        A4: per-patch log-uniform fraction of streamlines visible in the image
+        when ``label_decoupling`` is enabled (e.g. ``(0.5, 0.7)``).
     fiber_brightness_variation : float
         Multiplicative per-streamline brightness variation. This changes only
         the image signal, not the generated mask.
@@ -526,7 +541,74 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     except Exception as e:
         _vprint(f"Error loading streamlines: {e}")
         return
-    
+
+    # ==================================================================
+    # A3/A4: per-patch streamline-count control (default off)
+    # ==================================================================
+    # A3 keeps a random fraction for BOTH image and mask. A4 then keeps a
+    # further random fraction for the IMAGE only, while the mask is built from
+    # the full (post-A3) set. Both streams are derived from the existing patch
+    # seed with unique offsets so enabling one cannot perturb another.
+    patch_streamlines_voxel = list(streamlines_voxel)
+    full_streamlines_voxel = streamlines_voxel
+    mask_streamlines_voxel = None
+
+    def _sample_fraction(rng, fraction_range):
+        lo, hi = (float(v) for v in fraction_range)
+        if hi < lo:
+            lo, hi = hi, lo
+        lo = min(max(lo, 0.0), 1.0)
+        hi = min(max(hi, 0.0), 1.0)
+        if hi <= 0.0:
+            return 0.0
+        if lo <= 0.0:
+            return float(rng.uniform(lo, hi))
+        return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
+
+    def _subset_streamlines(items, fraction, rng):
+        n_items = len(items)
+        if n_items == 0 or fraction >= 1.0:
+            return list(items)
+        if fraction <= 0.0:
+            return []
+        n_keep = max(1, int(round(n_items * fraction)))
+        if n_keep >= n_items:
+            return list(items)
+        indices = np.sort(rng.choice(n_items, size=n_keep, replace=False))
+        return [items[int(i)] for i in indices]
+
+    if fiber_fraction_range is not None:
+        a3_rng = np.random.default_rng(
+            None if random_state is None else int(random_state) + 839
+        )
+        a3_fraction = _sample_fraction(a3_rng, fiber_fraction_range)
+        before_a3 = len(streamlines_voxel)
+        streamlines_voxel = _subset_streamlines(streamlines_voxel, a3_fraction, a3_rng)
+        full_streamlines_voxel = list(streamlines_voxel)
+        _vprint(
+            f"  A3 fiber fraction {a3_fraction:.3f}: "
+            f"{before_a3} -> {len(streamlines_voxel)} streamlines"
+        )
+
+    if label_decoupling:
+        if visible_fiber_fraction_range is None:
+            raise ValueError(
+                "label_decoupling=True requires visible_fiber_fraction_range=(lo, hi)"
+            )
+        full_streamlines_voxel = list(streamlines_voxel)
+        a4_rng = np.random.default_rng(
+            None if random_state is None else int(random_state) + 941
+        )
+        a4_fraction = _sample_fraction(a4_rng, visible_fiber_fraction_range)
+        streamlines_voxel = _subset_streamlines(
+            full_streamlines_voxel, a4_fraction, a4_rng
+        )
+        mask_streamlines_voxel = full_streamlines_voxel
+        _vprint(
+            f"  A4 label decoupling (EXPERIMENTAL) visible fraction {a4_fraction:.3f}: "
+            f"{len(mask_streamlines_voxel)} full -> {len(streamlines_voxel)} visible"
+        )
+
     # Determine slice range
     if slice_range is None:
         if orientation == 'coronal':
@@ -633,7 +715,47 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     
     # Calculate slice offset for coordinate mapping
     slice_start = min(slice_range)
-    
+
+    def _iter_clipped_segments(sl):
+        """Yield output-space segment endpoints for one streamline."""
+        sl_mapped = sl.copy()
+
+        # Adjust coordinates based on orientation and slice offset
+        if orientation == 'coronal':
+            # Y dimension is sliced, adjust Y coordinates
+            sl_mapped[:, 1] = sl[:, 1] - slice_start
+        elif orientation == 'axial':
+            # Z dimension is sliced, adjust Z coordinates
+            sl_mapped[:, 2] = sl[:, 2] - slice_start
+        else:  # sagittal
+            # X dimension is sliced, adjust X coordinates
+            sl_mapped[:, 0] = sl[:, 0] - slice_start
+
+        # Apply z-flip for correct alignment
+        sl_mapped[:, 2] = (dims[2] if orientation != 'axial' else num_slices) - sl_mapped[:, 2] - 1
+
+        max_idx = np.asarray(output_volume.shape, dtype=np.float32) - 1.0
+        for i in range(len(sl_mapped) - 1):
+            p0 = sl_mapped[i]
+            p1 = sl_mapped[i + 1]
+
+            # White matter mask check for both endpoints (use original coordinates)
+            if white_mask_data is not None:
+                x0, y0, z0 = int(np.round(np.clip(sl[i, 0], 0, dims[0]-1))), \
+                             int(np.round(np.clip(sl[i, 1], 0, dims[1]-1))), \
+                             int(np.round(np.clip(sl[i, 2], 0, dims[2]-1)))
+                x1, y1, z1 = int(np.round(np.clip(sl[i+1, 0], 0, dims[0]-1))), \
+                             int(np.round(np.clip(sl[i+1, 1], 0, dims[1]-1))), \
+                             int(np.round(np.clip(sl[i+1, 2], 0, dims[2]-1)))
+                if (white_mask_data[x0, y0, z0] < 0.5 or white_mask_data[x1, y1, z1] < 0.5):
+                    # Yield a sentinel so callers still advance per-segment RNG
+                    # exactly as the original inline loop did.
+                    yield None, None
+                    continue
+
+            # Clip to output volume bounds
+            yield np.clip(p0, 0.0, max_idx), np.clip(p1, 0.0, max_idx)
+
     # Helper: 3D line drawing between two 3D points
     def draw_line_3d(p0, p1, intensity, volume, tissue_threshold, mask_volume=None, signal_volume=None):
         """Draw 3D line between two points using 3D Bresenham"""
@@ -827,14 +949,19 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     base_volume_for_fibers = output_volume.copy() if tone_down_fibers else None
     
     needs_density_accumulator = fiber_render_mode in ('density', 'embedded')
-    needs_signal_accumulator = needs_density_accumulator and variable_fiber_intensity
-    force_cpu_variable_intensity = variable_fiber_intensity
+    # A4 needs separate signal (visible subset) and mask (full set) accumulators
+    # even when per-fiber brightness is constant, so density mode still shows
+    # only the visible subset.
+    needs_signal_accumulator = needs_density_accumulator and (
+        variable_fiber_intensity or bool(label_decoupling)
+    )
+    force_cpu_rasterization = variable_fiber_intensity or bool(label_decoupling)
 
     # Initialize mask accumulator if needed
     # Use function parameter use_gpu to decide
     local_xp = xp if (
         use_gpu
-        and not force_cpu_variable_intensity
+        and not force_cpu_rasterization
         and 'gpu_result' in globals()
         and gpu_result.get('cupy_available', False)
     ) else np
@@ -854,11 +981,16 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     local_use_gpu = (
         use_gpu
         and not fiber_antialias
-        and not force_cpu_variable_intensity
+        and not force_cpu_rasterization
         and 'gpu_result' in globals()
         and gpu_result.get('cupy_available', False)
     )
-    if use_gpu and force_cpu_variable_intensity:
+    if use_gpu and label_decoupling:
+        _vprint(
+            "A4 label decoupling requested; using CPU rasterization. The GPU line "
+            "kernel writes signal and mask together, so it cannot decouple them."
+        )
+    elif use_gpu and variable_fiber_intensity:
         _vprint("Using CPU streamline rasterization for variable fiber brightness.")
     if local_use_gpu:
         _vprint(f"Transferring volume to GPU for streamline rendering")
@@ -870,51 +1002,22 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
     segments_p1 = []
 
     if min_streamlines_rendered is not None and int(min_streamlines_rendered) > 0:
-        if len(streamlines_voxel) < int(min_streamlines_rendered):
-            _vprint(f"Skipping patch: only {len(streamlines_voxel)} streamlines, need at least {min_streamlines_rendered}")
+        if len(patch_streamlines_voxel) < int(min_streamlines_rendered):
+            _vprint(f"Skipping patch: only {len(patch_streamlines_voxel)} streamlines, need at least {min_streamlines_rendered}")
             return None
+
+    # Under A4 the image pass must not write the mask; the full set is drawn
+    # into the mask accumulator separately below.
+    signal_mask_target = None if label_decoupling else mask_accumulator
 
     for sl in tqdm(streamlines_voxel, desc="Rendering streamlines", disable=not verbose):
         streamline_intensity = sample_streamline_intensity()
 
-        # Map streamlines to output volume coordinates
-        sl_mapped = sl.copy()
-        
-        # Adjust coordinates based on orientation and slice offset
-        if orientation == 'coronal':
-            # Y dimension is sliced, adjust Y coordinates
-            sl_mapped[:, 1] = sl[:, 1] - slice_start
-        elif orientation == 'axial':
-            # Z dimension is sliced, adjust Z coordinates  
-            sl_mapped[:, 2] = sl[:, 2] - slice_start
-        else:  # sagittal
-            # X dimension is sliced, adjust X coordinates
-            sl_mapped[:, 0] = sl[:, 0] - slice_start
-        
-        # Apply z-flip for correct alignment
-        sl_mapped[:, 2] = (dims[2] if orientation != 'axial' else num_slices) - sl_mapped[:, 2] - 1
-        
-        # Draw lines between consecutive points in 3D
-        for i in range(len(sl_mapped) - 1):
-            p0 = sl_mapped[i]
-            p1 = sl_mapped[i + 1]
+        for p0_clipped, p1_clipped in _iter_clipped_segments(sl):
             segment_intensity = sample_segment_intensity(streamline_intensity)
-            
-            # White matter mask check for both endpoints (use original coordinates)
-            if white_mask_data is not None:
-                x0, y0, z0 = int(np.round(np.clip(sl[i, 0], 0, dims[0]-1))), \
-                             int(np.round(np.clip(sl[i, 1], 0, dims[1]-1))), \
-                             int(np.round(np.clip(sl[i, 2], 0, dims[2]-1)))
-                x1, y1, z1 = int(np.round(np.clip(sl[i+1, 0], 0, dims[0]-1))), \
-                             int(np.round(np.clip(sl[i+1, 1], 0, dims[1]-1))), \
-                             int(np.round(np.clip(sl[i+1, 2], 0, dims[2]-1)))
-                if (white_mask_data[x0, y0, z0] < 0.5 or white_mask_data[x1, y1, z1] < 0.5):
-                    continue
-            
-            # Clip to output volume bounds
-            p0_clipped = np.clip(p0, [0, 0, 0], [output_volume.shape[0]-1, output_volume.shape[1]-1, output_volume.shape[2]-1])
-            p1_clipped = np.clip(p1, [0, 0, 0], [output_volume.shape[0]-1, output_volume.shape[1]-1, output_volume.shape[2]-1])
-            
+            if p0_clipped is None:
+                continue
+
             if local_use_gpu:
                 segments_p0.append(np.rint(p0_clipped).astype(np.int32))
                 segments_p1.append(np.rint(p1_clipped).astype(np.int32))
@@ -925,7 +1028,7 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
                     segment_intensity,
                     output_volume,
                     tissue_threshold,
-                    mask_accumulator,
+                    signal_mask_target,
                     fiber_signal_accumulator,
                 )
             else:
@@ -935,11 +1038,46 @@ def create_3d_volume_with_streamlines(nifti_file, trk_file, output_file,
                     segment_intensity,
                     output_volume,
                     tissue_threshold,
-                    mask_accumulator,
+                    signal_mask_target,
                     fiber_signal_accumulator,
                 )
-        
+
         streamlines_rendered += 1
+
+    # A4: build the label from the full (post-A3) streamline set. Intensity 0
+    # leaves the image untouched; only the mask accumulator is written.
+    if label_decoupling and mask_streamlines_voxel is not None and mask_accumulator is not None:
+        _vprint(
+            f"  A4: building mask from {len(mask_streamlines_voxel)} full-set streamlines..."
+        )
+        for sl in tqdm(
+            mask_streamlines_voxel,
+            desc="Rendering full-set mask",
+            disable=not verbose,
+        ):
+            for p0_clipped, p1_clipped in _iter_clipped_segments(sl):
+                if p0_clipped is None:
+                    continue
+                if fiber_antialias:
+                    draw_line_3d_antialias(
+                        p0_clipped,
+                        p1_clipped,
+                        0.0,
+                        output_volume,
+                        tissue_threshold,
+                        mask_accumulator,
+                        None,
+                    )
+                else:
+                    draw_line_3d(
+                        p0_clipped,
+                        p1_clipped,
+                        0.0,
+                        output_volume,
+                        tissue_threshold,
+                        mask_accumulator,
+                        None,
+                    )
 
     if local_use_gpu and len(segments_p0) > 0:
         used_gpu_kernel = False
@@ -1224,6 +1362,16 @@ if __name__ == '__main__':
     parser.add_argument('--fiber_smoothing_sigma', type=float, default=0.0)
     parser.add_argument('--fiber_antialias', action='store_true')
     parser.add_argument('--min_streamlines_rendered', type=int, default=None)
+    parser.add_argument('--fiber_fraction_range', type=float, nargs=2, default=None,
+                        metavar=('LO', 'HI'),
+                        help='A3: per-patch log-uniform fraction of streamlines to keep '
+                             'for image AND mask (default: off, use all)')
+    parser.add_argument('--label_decoupling', action='store_true',
+                        help='A4 (EXPERIMENTAL): image shows a random subset while the mask '
+                             'uses the full set. Judge with real-region metrics, not synthetic Dice')
+    parser.add_argument('--visible_fiber_fraction_range', type=float, nargs=2,
+                        default=[0.5, 0.7], metavar=('LO', 'HI'),
+                        help='A4: visible image fraction when --label_decoupling is on (default: 0.5 0.7)')
     parser.add_argument('--fiber_brightness_variation', type=float, default=0.35)
     parser.add_argument('--fiber_segment_brightness_variation', type=float, default=0.15)
     parser.add_argument('--fiber_render_mode', default='additive', choices=['additive', 'density', 'embedded'])
@@ -1278,6 +1426,9 @@ if __name__ == '__main__':
         fiber_smoothing_sigma=args.fiber_smoothing_sigma,
         fiber_antialias=args.fiber_antialias,
         min_streamlines_rendered=args.min_streamlines_rendered,
+        fiber_fraction_range=None if args.fiber_fraction_range is None else tuple(args.fiber_fraction_range),
+        label_decoupling=args.label_decoupling,
+        visible_fiber_fraction_range=tuple(args.visible_fiber_fraction_range),
         fiber_brightness_variation=args.fiber_brightness_variation,
         fiber_segment_brightness_variation=args.fiber_segment_brightness_variation,
         fiber_render_mode=args.fiber_render_mode,

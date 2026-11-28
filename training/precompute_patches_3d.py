@@ -122,6 +122,9 @@ def render_trk(
     domain_ranges=None,
     randomization_strength: float = 1.0,
     randomization_p_extreme: float = 0.1,
+    fiber_fraction_range=None,
+    label_decoupling: bool = False,
+    visible_fiber_fraction_range=None,
 ):
     target_dir = output_dir / trk_path.stem
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -257,7 +260,15 @@ def render_trk(
             mask_binary_threshold=mask_binary_threshold,
             soft_mask=soft_mask,
             use_gpu=use_gpu,
+            fiber_fraction_range=fiber_fraction_range,
+            label_decoupling=label_decoupling,
+            visible_fiber_fraction_range=visible_fiber_fraction_range,
         )
+        # A3/A4 need a deterministic per-patch seed for the streamline subset.
+        # Only inject it when a new feature is active so the legacy path is
+        # completely unchanged.
+        if fiber_fraction_range is not None or label_decoupling:
+            render_kwargs["random_state"] = 1000 + _patch_idx
         render_kwargs = apply_overrides(render_kwargs, domain_overrides)
         create_3d(**render_kwargs)
 
@@ -388,6 +399,17 @@ def main():
                         help="0=off, 1=nominal ranges, >1 widens around the centre (default: 1.0)")
     parser.add_argument("--randomization_p_extreme", type=float, default=0.1,
                         help="Probability a knob is drawn from a 2x widened range (default: 0.1)")
+    parser.add_argument("--fiber_fraction_range", type=float, nargs=2, default=None,
+                        metavar=("LO", "HI"),
+                        help="A3: per-patch log-uniform fraction of streamlines kept for "
+                             "image AND mask (default: off, use all)")
+    parser.add_argument("--label_decoupling", action="store_true", default=False,
+                        help="A4 (EXPERIMENTAL): image shows a random subset while the mask "
+                             "uses the full set; judge with real-region metrics")
+    parser.add_argument("--visible_fiber_fraction_range", type=float, nargs=2,
+                        default=[0.5, 0.7], metavar=("LO", "HI"),
+                        help="A4: visible image fraction when --label_decoupling is on "
+                             "(default: 0.5 0.7)")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -490,6 +512,9 @@ def main():
             domain_ranges=domain_ranges,
             randomization_strength=args.randomization_strength,
             randomization_p_extreme=args.randomization_p_extreme,
+            fiber_fraction_range=None if args.fiber_fraction_range is None else tuple(args.fiber_fraction_range),
+            label_decoupling=args.label_decoupling,
+            visible_fiber_fraction_range=tuple(args.visible_fiber_fraction_range),
         )
         rendered = len(list((output_dir / trk_path.stem).glob("*_3d.nii.gz")))
         total = len(list(output_dir.rglob("*_3d.nii.gz")))
