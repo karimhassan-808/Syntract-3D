@@ -47,7 +47,13 @@ VOXEL_SIZE  = 0.001
 MIN_SL      = 2
 
 
-def get_one_patch(random_state: int = 42, input_nifti: str = INPUT_NIFTI, trk_path: str = WAVY_TRK):
+def get_one_patch(
+    random_state: int = 42,
+    input_nifti: str = INPUT_NIFTI,
+    trk_path: str = WAVY_TRK,
+    enable_injection_blobs: bool = False,
+    injection_blob_prob: float = 0.3,
+):
     """
     Return (vol, mask) float32 arrays shaped (D, H, W), normalised to [0,1].
     Uses the same augmentation settings as the reference image:
@@ -127,6 +133,8 @@ def get_one_patch(random_state: int = 42, input_nifti: str = INPUT_NIFTI, trk_pa
                 cell_blob_count=200,
                 cell_blob_intensity=0.5,
                 cell_blob_radius_range=(3.0, 8.0),
+                enable_injection_blobs=enable_injection_blobs,
+                injection_blob_prob=injection_blob_prob,
                 enable_tissue_artifacts=False,
                 enable_granular_noise=True,
                 enable_speckle_noise=True,
@@ -234,10 +242,20 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--nifti", default=INPUT_NIFTI, help="Reference blockface NIfTI volume")
     parser.add_argument("--trk", default=WAVY_TRK, help="Registered (densified) TRK file")
+    parser.add_argument("--enable_injection_blobs", action="store_true",
+                        help="Add image-only injection-site blobs (A1)")
+    parser.add_argument("--injection_blob_prob", type=float, default=0.3,
+                        help="A1: per-patch probability of injection blobs (default: 0.3)")
     args = parser.parse_args()
 
     print("Generating one 3D patch…")
-    vol, mask = get_one_patch(random_state=args.seed, input_nifti=args.nifti, trk_path=args.trk)
+    vol, mask = get_one_patch(
+        random_state=args.seed,
+        input_nifti=args.nifti,
+        trk_path=args.trk,
+        enable_injection_blobs=args.enable_injection_blobs,
+        injection_blob_prob=args.injection_blob_prob,
+    )
     plot_patch(vol, mask, out_path=args.out)
 
 

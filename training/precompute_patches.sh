@@ -84,6 +84,26 @@ python -u precompute_patches_3d.py \
     --disable_dash_noise \
     --enable_horizontal_banding --banding_strength 0.35 --banding_axis 1
 
+# ---------------------------------------------------------------------------
+# SynTract-2D expansion flags (ALL DEFAULT OFF — uncomment deliberately).
+# The active configuration above is intentionally unchanged.
+# ---------------------------------------------------------------------------
+# A1: image-only injection-site blobs (never touches the mask).
+#   --enable_injection_blobs --injection_blob_prob 0.3 \
+#   --injection_blob_count_range 1 3 \
+#   --injection_blob_radius_range_frac 0.08 0.20 \
+#   --injection_blob_intensity_range 0.6 1.2
+#
+# A2: per-patch domain randomisation of existing render knobs.
+#   --randomize_domain --randomization_config ../configs/domain_randomization.example.json \
+#   --randomization_strength 1.0 --randomization_p_extreme 0.1
+#
+# A3: per-patch variable fiber count (same subset for image and mask).
+#   --fiber_fraction_range 0.4 1.0
+#
+# A4: EXPERIMENTAL sparse signal, full label. Judge with real-region metrics.
+#   --label_decoupling --visible_fiber_fraction_range 0.5 0.7
+
 echo "=== Precompute complete. Cached patches in ${OUTPUT_DIR} ==="
 echo "Sanity check — number of rendered volume/mask pairs:"
 find "${OUTPUT_DIR}" -name '*_3d.nii.gz' | wc -l

@@ -125,6 +125,11 @@ def render_trk(
     fiber_fraction_range=None,
     label_decoupling: bool = False,
     visible_fiber_fraction_range=None,
+    enable_injection_blobs: bool = False,
+    injection_blob_prob: float = 0.3,
+    injection_blob_count_range=(1, 3),
+    injection_blob_radius_range_frac=(0.08, 0.20),
+    injection_blob_intensity_range=(0.6, 1.2),
 ):
     target_dir = output_dir / trk_path.stem
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -263,6 +268,11 @@ def render_trk(
             fiber_fraction_range=fiber_fraction_range,
             label_decoupling=label_decoupling,
             visible_fiber_fraction_range=visible_fiber_fraction_range,
+            enable_injection_blobs=enable_injection_blobs,
+            injection_blob_prob=injection_blob_prob,
+            injection_blob_count_range=injection_blob_count_range,
+            injection_blob_radius_range_frac=injection_blob_radius_range_frac,
+            injection_blob_intensity_range=injection_blob_intensity_range,
         )
         # A3/A4 need a deterministic per-patch seed for the streamline subset.
         # Only inject it when a new feature is active so the legacy path is
@@ -410,6 +420,18 @@ def main():
                         default=[0.5, 0.7], metavar=("LO", "HI"),
                         help="A4: visible image fraction when --label_decoupling is on "
                              "(default: 0.5 0.7)")
+    parser.add_argument("--enable_injection_blobs", action="store_true", default=False,
+                        help="A1: add smooth bright injection-site blobs to the image only")
+    parser.add_argument("--injection_blob_prob", type=float, default=0.3,
+                        help="A1: per-patch probability of injection blobs (default: 0.3)")
+    parser.add_argument("--injection_blob_count_range", type=int, nargs=2, default=[1, 3],
+                        metavar=("LO", "HI"), help="A1: inclusive blob count range (default: 1 3)")
+    parser.add_argument("--injection_blob_radius_range_frac", type=float, nargs=2,
+                        default=[0.08, 0.20], metavar=("LO", "HI"),
+                        help="A1: blob radius as a fraction of min(volume.shape) (default: 0.08 0.20)")
+    parser.add_argument("--injection_blob_intensity_range", type=float, nargs=2,
+                        default=[0.6, 1.2], metavar=("LO", "HI"),
+                        help="A1: blob amplitude relative to the 99th percentile (default: 0.6 1.2)")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -515,6 +537,11 @@ def main():
             fiber_fraction_range=None if args.fiber_fraction_range is None else tuple(args.fiber_fraction_range),
             label_decoupling=args.label_decoupling,
             visible_fiber_fraction_range=tuple(args.visible_fiber_fraction_range),
+            enable_injection_blobs=args.enable_injection_blobs,
+            injection_blob_prob=args.injection_blob_prob,
+            injection_blob_count_range=tuple(args.injection_blob_count_range),
+            injection_blob_radius_range_frac=tuple(args.injection_blob_radius_range_frac),
+            injection_blob_intensity_range=tuple(args.injection_blob_intensity_range),
         )
         rendered = len(list((output_dir / trk_path.stem).glob("*_3d.nii.gz")))
         total = len(list(output_dir.rglob("*_3d.nii.gz")))
