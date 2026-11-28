@@ -47,8 +47,10 @@ python predict_real_region.py --zarr /path/to/volume.ome.zarr --checkpoint best_
 Two production packages plus a training tree:
 
 - [preprocessing/](preprocessing/) — core MRI/tractography processing. [full_volume.py](preprocessing/full_volume.py) (`process_and_save`) is the traditional full-volume path; [patch_extraction.py](preprocessing/patch_extraction.py) is the default patch-first path; [nifti_resampling.py](preprocessing/nifti_resampling.py), [streamline_processing.py](preprocessing/streamline_processing.py), [densify.py](preprocessing/densify.py), [ants_transform.py](preprocessing/ants_transform.py), [gpu_utils.py](preprocessing/gpu_utils.py).
-- [rendering/](rendering/) — rendering. [example_generation.py](rendering/example_generation.py) builds 2D synthetic examples; [slice_renderer.py](rendering/slice_renderer.py) saves NIfTI/TRK visualizations and masks; [volume_renderer.py](rendering/volume_renderer.py) does 3D rendering with streamlines; [slice_augmentation.py](rendering/slice_augmentation.py) drives the weighted preset selection (clean 30% / subtle 30% / moderate 20% / heavy 20%); [volume_artifact_augmentation.py](rendering/volume_artifact_augmentation.py) is image-only 3D realism for training.
+- [rendering/](rendering/) — rendering. [example_generation.py](rendering/example_generation.py) builds 2D synthetic examples; [slice_renderer.py](rendering/slice_renderer.py) saves NIfTI/TRK visualizations and masks; [volume_renderer.py](rendering/volume_renderer.py) does 3D rendering with streamlines; [slice_augmentation.py](rendering/slice_augmentation.py) drives the weighted preset selection (clean 30% / subtle 30% / moderate 20% / heavy 20%); [volume_artifact_augmentation.py](rendering/volume_artifact_augmentation.py) is image-only 3D realism for training; [domain_randomization.py](rendering/domain_randomization.py) is the NumPy-only per-patch render-knob sampler (A2).
+- [configs/](configs/) — JSON examples, notably [domain_randomization.example.json](configs/domain_randomization.example.json) for A2 range overrides.
 - [training/](training/) — PyTorch Lightning 3D training, OME-Zarr loading, prediction, preview. Notable: [unet3d.py](training/unet3d.py), [losses.py](training/losses.py), [datamodules/datasets.py](training/datamodules/datasets.py) (`SyntheticDataset3D` / `OnTheFlySyntheticData3D`), [datamodules/dataloaders.py](training/datamodules/dataloaders.py) (Lightning DataModules), [datamodules/omezarr.py](training/datamodules/omezarr.py) (physical-scale patch extraction → fixed output tensor shapes), [precompute_patches_3d.py](training/precompute_patches_3d.py).
+- [tests/golden/](tests/golden/) — [make_baseline.py](tests/golden/make_baseline.py) renders a tiny 40³ deterministic case; [baseline_small.npz](tests/golden/baseline_small.npz) pins default rendering. New extension tests: `test_injection_blobs.py`, `test_domain_randomization.py`, `test_fiber_fraction.py`, `test_golden_regression.py`.
 
 The main data flow: load NIfTI+TRK → optional ANTs transform → auto-calculate target dims from physical size and `voxel_size` (`syntract.py::calculate_target_dimensions`, constrained to 32–4000 voxels/dim, aspect ratio preserved) → sample valid patch locations with a streamline-count threshold → resample only those patches → clip streamlines to the patch FOV → render 2D/3D → save masks/summaries.
 
@@ -66,6 +68,10 @@ The main data flow: load NIfTI+TRK → optional ANTs transform → auto-calculat
       from module import function
   ```
   Preserve this shape when adding new modules.
+- **New augmentations are default-off and seeded.** Every 2D-expansion feature must leave the default output byte-for-byte unchanged; all randomness comes from the existing per-patch seed plus a unique offset. Never change an existing default to enable a new feature.
+- **Image-only effects never touch the mask.** Injection blobs, grain, banding, speckle, etc. modify the image only. Soft (fractional) masks are preserved — never threshold them with `> 0`.
+- **A4 label decoupling is experimental.** It can raise false positives, so judge it with real-region metrics, not synthetic Dice.
+- **Fiber-contrast floor guard.** Domain randomisation may only vary fiber brightness/contrast upward from the production default; the floor is enforced in `rendering/domain_randomization.py` and every clamp is logged at debug level.
 - **Coordinate systems are easy to break.** Streamlines, RAS, voxel coords, NIfTI affines, and ANTs transforms (warp + inverse warp + affine, converted to RAS+ for TrackVis) all interact in `preprocessing/`. Be careful around `ants_transform.py` and `streamline_processing.py`.
 - **Mask defaults are intentionally aggressive in current main paths:** `mask_thickness=1` (auto-scales by image size), `density_threshold=0.6`, `min_bundle_size=2000`, `use_high_density_masks=True`. The README lists older lighter defaults (`0.15` / `20`) for documented args — the unified internal defaults are the aggressive ones. Don't mix old and new defaults in the same code path.
 - **Memory discipline.** Use `nib.load(..., mmap=True)`, batch + `gc.collect()` between batches, close matplotlib figures (`plt.ioff()`, low `figure.max_open_warning`). Generated NIfTI/TRK/PNG outputs can be huge — don't delete or overwrite user outputs unless explicitly asked.
@@ -82,6 +88,32 @@ Generating training data to match high-resolution light-sheet (SPIM/OME-Zarr) in
 - **Soft (partial-volume) masks.** A binary voxel mask of a 1µm-thin diagonal fiber always stair-steps; `soft_mask=True` in `create_3d_volume_with_streamlines` keeps fractional sub-voxel coverage (smooth, accurate, continuous). The mask rasterizer accumulates trilinear weights (not nearest-voxel). The datamodule preserves soft labels (`np.clip(mask, 0, 1)`, not `mask > 0`); BCE accepts soft targets. For a clean *binary* tube instead, set `soft_mask=False` + `mask_smoothing_sigma≈1.0` + `mask_binary_threshold≈0.2`.
 - **Cell-body blob distractors.** `enable_cell_blobs=True` scatters Gaussian blobs into the tissue *image only* (never the mask) so the model learns fiber-vs-cell. See `add_cell_body_blobs`.
 - **[thicken_trk.py](thicken_trk.py)** turns a sparse TRK into a denser bundle (parallel offset siblings) and/or adds organic micro-curvature (`--wave_amplitude_um`). Needed because at small FOV a single tractography streamline is straight and sparse; real fiber fields have many curved fibers. Use `--copies 1 --wave_amplitude_um N` to curve without thickening.
+
+## Synthesis extensions (2D expansion)
+
+Opt-in realism/diversity features ported from the 2D pipeline. **All default OFF**; with defaults the rendering is byte-for-byte unchanged (locked by `tests/test_golden_regression.py`). Randomness always derives from the existing per-patch seed plus a unique offset.
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--enable_injection_blobs` | `False` | A1: smooth bright injection-site blob, image only |
+| `--injection_blob_prob` | `0.3` | A1: per-patch fire probability |
+| `--injection_blob_count_range LO HI` | `1 3` | A1: inclusive blob count |
+| `--injection_blob_radius_range_frac LO HI` | `0.08 0.20` | A1: radius as a fraction of `min(volume.shape)` |
+| `--injection_blob_intensity_range LO HI` | `0.6 1.2` | A1: amplitude relative to the volume 99th percentile |
+| `--randomize_domain` | `False` | A2: per-patch randomisation of existing render knobs |
+| `--randomization_config PATH` | `None` | A2: JSON range overrides (see `configs/domain_randomization.example.json`) |
+| `--randomization_strength` | `1.0` | A2: 0 = off, 1 = nominal, >1 widens around the centre |
+| `--randomization_p_extreme` | `0.1` | A2: chance a knob is drawn from a 2x widened range |
+| `--fiber_fraction_range LO HI` | `None` (off) | A3: per-patch log-uniform streamline fraction for image AND mask |
+| `--label_decoupling` | `False` | A4 (EXPERIMENTAL): image subset, mask from the full set |
+| `--visible_fiber_fraction_range LO HI` | `0.5 0.7` | A4: visible image fraction when decoupling is on |
+
+- **A1 — injection-site blob** ([volume_artifact_augmentation.py](rendering/volume_artifact_augmentation.py) `add_injection_site_blobs`, called from [volume_renderer.py](rendering/volume_renderer.py)). Render-chain position: **Phase 1, right after the cell-blob block and before fibers**, so no fiber-mask exclusion is needed and the later Poisson/banding/speckle acts on it. It never touches the mask accumulator. Only the smooth blob is ported — no radiating streamlines (they would look like fibers with an empty mask).
+- **A2 — wider per-patch randomisation** ([domain_randomization.py](rendering/domain_randomization.py): `ParamRange`, `DEFAULT_RANGES`, `load_ranges`, `sample_render_overrides`, `apply_overrides`). Ranges are centred on `training/precompute_patches.sh`. Fiber brightness/contrast has a hard floor at the production value (upward-only, modest). Clamps log at debug. Per-patch overrides are written next to the patch as `*_3d_params.json`; the dataset globs only `*_3d.nii.gz` / `*_3d_mask.nii.gz`, so sidecars are never loaded as data.
+- **A3 — variable fiber count** (`--fiber_fraction_range`). After patch extraction/clipping, a seeded log-uniform fraction of the patch's streamlines is kept; the **same** subset feeds image and mask. At least one streamline is kept unless the sampled fraction is 0.
+- **A4 — sparse signal, full label (EXPERIMENTAL)** (`--label_decoupling`). The image renders a random subset while the mask is built from the full post-A3 set. The CPU rasterizer writes signal and mask separately; the CuPy line kernel writes both together, so requesting decoupling forces CPU rasterization (loudly, never silently). Judge with real-region metrics, not synthetic Dice.
+
+**Golden baseline.** `tests/golden/baseline_small.npz` is produced by `python tests/golden/make_baseline.py` (tiny 40³ deterministic case, CPU, fixed seed). Regenerate it **only** for an intentional change to default rendering behaviour. A refactor, a new default-off feature, or an unrelated bug fix must never require regeneration — a failing `test_golden_regression.py` is a regression.
 
 ## Visualising a 3D training patch
 
@@ -141,6 +173,8 @@ Fixed during the 2026-09 cleanup (do not reintroduce): `process_and_save()` now 
 
 - Disabling patch processing by default, hard-coding GPU, mixing mask defaults, leaving matplotlib figures open in batch loops, assuming dimensions instead of using auto-calculation, rewriting large modules for style.
 - Reverting the fine-resolution fixes above (FOV anchoring, streamline-anchored sampling, percentile normalization, soft masks) — they fix real bugs exposed at sub-micron voxel sizes, not cosmetic preferences.
+- Enabling any 2D-expansion flag by default, letting an image-only augmentation touch the mask, or regenerating the golden baseline for a refactor/default-off feature.
+- Using A4 (`--label_decoupling`) and judging it by synthetic Dice — it deliberately creates false positives, so it needs real-region metrics.
 - Running a full 128³ 3D forward pass on a laptop CPU — it allocates GB of activations and OOMs the machine. Use a GPU (cluster) for any `*_3d` inference/sanity script.
 - `16-mixed` precision for 3D training (use bf16), committing `Model_prediction/` / `*.npy` / `*.ckpt` / `precomputed_patches/` (all gitignored — large binaries).
 
