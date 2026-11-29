@@ -17,7 +17,7 @@
       "low": 1.0,
       "high": 2.0,
       "floor": 0.0,
-      "ceil": 3.0
+      "ceil": 2.3
     },
     "gamma": {
       "low": 1.9,

@@ -95,8 +95,9 @@ python -u precompute_patches_3d.py \
 #   --injection_blob_intensity_range 0.6 1.2
 #
 # A2: per-patch domain randomisation of existing render knobs.
+# Explicitly passed render flags win over randomised values.
 #   --randomize_domain --randomization_config ../configs/domain_randomization.example.json \
-#   --randomization_strength 1.0 --randomization_p_extreme 0.1
+#   --randomization_strength 2.0 --randomization_p_extreme 0.1
 #
 # A3: per-patch variable fiber count (same subset for image and mask).
 #   --fiber_fraction_range 0.4 1.0

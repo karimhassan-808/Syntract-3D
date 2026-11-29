@@ -343,6 +343,7 @@ def add_injection_site_blobs(
     radius_range_frac=(0.08, 0.20),
     intensity_range=(0.6, 1.2),
     random_state: Optional[int] = None,
+    max_value: Optional[float] = 250.0,
 ) -> np.ndarray:
     """Add smooth bright injection-site blobs to the tissue IMAGE only.
 
@@ -355,6 +356,13 @@ def add_injection_site_blobs(
     of ``min(volume.shape)`` and amplitudes are relative to the 99th percentile
     of the volume, so the effect is scale-independent. Image-only; never touches
     the mask accumulator. NumPy-only.
+
+    ``max_value`` caps the blob contribution per voxel (default 250). Additive
+    fiber drawing clamps at 255, so a blob core sitting at 255 would swallow a
+    crossing fiber and make it look dimmer than its surroundings. Capping the
+    blob leaves headroom for the fiber. Pre-existing voxels above ``max_value``
+    are left untouched (the cap only limits what the blob adds); pass ``None``
+    to disable the cap.
     """
     arr = np.asarray(volume, dtype=np.float32)
     probability = float(probability)
@@ -405,7 +413,16 @@ def add_injection_site_blobs(
         xx, yy, zz = np.mgrid[x0:x1, y0:y1, z0:z1]
         d2 = (xx - cx) ** 2 + (yy - cy) ** 2 + (zz - cz) ** 2
         gaussian = np.exp(-d2 / (2.0 * radius * radius)).astype(np.float32)
-        out[x0:x1, y0:y1, z0:z1] += amplitude * gaussian
+        region = out[x0:x1, y0:y1, z0:z1]
+        contribution = amplitude * gaussian
+        if max_value is not None:
+            # Only brighten up to the cap; never dim voxels that are already
+            # brighter than it (e.g. tissue highlights).
+            headroom = np.maximum(float(max_value) - region, np.float32(0.0))
+            contribution = np.minimum(contribution, headroom).astype(
+                np.float32, copy=False
+            )
+        region += contribution
 
     return np.clip(out, 0.0, None).astype(np.float32, copy=False)
 

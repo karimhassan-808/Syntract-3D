@@ -36,13 +36,19 @@ from batch_processing import process_patches_inmemory  # type: ignore
 try:
     from rendering.domain_randomization import (
         apply_overrides,
+        explicit_domain_keys,
+        filter_protected_overrides,
         load_ranges,
+        per_patch_seed,
         sample_render_overrides,
     )
 except ImportError:  # standalone-script fallback
     from domain_randomization import (  # type: ignore
         apply_overrides,
+        explicit_domain_keys,
+        filter_protected_overrides,
         load_ranges,
+        per_patch_seed,
         sample_render_overrides,
     )
 
@@ -122,6 +128,7 @@ def render_trk(
     domain_ranges=None,
     randomization_strength: float = 1.0,
     randomization_p_extreme: float = 0.1,
+    protected_domain_keys=None,
     fiber_fraction_range=None,
     label_decoupling: bool = False,
     visible_fiber_fraction_range=None,
@@ -180,11 +187,15 @@ def render_trk(
         if not trk_path_out.exists():
             continue
 
+        # Per-patch seed includes a hash of the TRK stem, because patch indices
+        # restart for every TRK and would otherwise repeat the same draws.
+        patch_seed = per_patch_seed(trk_path.stem, _patch_idx)
+
         # Domain randomization on fiber THICKNESS: vary per patch so the model
         # learns the invariant (a continuous tubular structure) rather than a
         # fixed width. Length/curvature already vary naturally per patch.
-        # Deterministic per patch (idx-seeded) for reproducible precomputes.
-        _rng = _random.Random(1000 + _patch_idx)
+        # Deterministic per patch for reproducible precomputes.
+        _rng = _random.Random(patch_seed)
         _fiber_sigma = fiber_smoothing_sigma
         _mask_sigma = mask_smoothing_sigma
         if fiber_smoothing_sigma_range is not None:
@@ -202,17 +213,20 @@ def render_trk(
             continue
 
         # A2: sample this patch's render-knob overrides from a dedicated seeded
-        # stream (existing per-patch seed + a unique offset). Empty when off.
+        # stream (per-TRK/per-patch seed + a unique offset). Empty when off.
+        # Explicitly passed CLI flags win over randomised values.
         domain_overrides = {}
         if domain_ranges is not None:
-            dr_rng = np.random.default_rng(
-                1000 + _patch_idx + DOMAIN_RANDOMIZATION_SEED_OFFSET
-            )
+            dr_seed = (patch_seed + DOMAIN_RANDOMIZATION_SEED_OFFSET) % (2**32 - 1)
+            dr_rng = np.random.default_rng(dr_seed)
             domain_overrides = sample_render_overrides(
                 domain_ranges,
                 dr_rng,
                 strength=randomization_strength,
                 p_extreme=randomization_p_extreme,
+            )
+            domain_overrides = filter_protected_overrides(
+                domain_overrides, protected_domain_keys
             )
 
         render_kwargs = dict(
@@ -274,11 +288,16 @@ def render_trk(
             injection_blob_radius_range_frac=injection_blob_radius_range_frac,
             injection_blob_intensity_range=injection_blob_intensity_range,
         )
-        # A3/A4 need a deterministic per-patch seed for the streamline subset.
-        # Only inject it when a new feature is active so the legacy path is
-        # completely unchanged.
-        if fiber_fraction_range is not None or label_decoupling:
-            render_kwargs["random_state"] = 1000 + _patch_idx
+        # Any new feature that draws random values needs a deterministic
+        # per-patch seed. Only inject it when one is active so the legacy path
+        # is completely unchanged.
+        if (
+            fiber_fraction_range is not None
+            or label_decoupling
+            or enable_injection_blobs
+            or domain_ranges is not None
+        ):
+            render_kwargs["random_state"] = patch_seed
         render_kwargs = apply_overrides(render_kwargs, domain_overrides)
         create_3d(**render_kwargs)
 
@@ -401,12 +420,13 @@ def main():
                         help="Normalized mask threshold. Higher makes masks thinner (default: 0.01)")
     parser.add_argument("--no_gpu", action="store_true", help="Force CPU rendering even if CUDA is available")
     parser.add_argument("--randomize_domain", action="store_true", default=False,
-                        help="Per-patch randomise existing render knobs (A2, default off)")
+                        help="Per-patch randomise existing render knobs (A2, default off). "
+                             "Explicitly passed render flags win over randomised values")
     parser.add_argument("--randomization_config", default=None,
                         help="JSON overrides for the domain-randomization ranges "
                              "(see configs/domain_randomization.example.json)")
     parser.add_argument("--randomization_strength", type=float, default=1.0,
-                        help="0=off, 1=nominal ranges, >1 widens around the centre (default: 1.0)")
+                        help="0=off, 1=nominal ranges, 2-3=wide ranges (default: 1.0)")
     parser.add_argument("--randomization_p_extreme", type=float, default=0.1,
                         help="Probability a knob is drawn from a 2x widened range (default: 0.1)")
     parser.add_argument("--fiber_fraction_range", type=float, nargs=2, default=None,
@@ -433,6 +453,14 @@ def main():
                         default=[0.6, 1.2], metavar=("LO", "HI"),
                         help="A1: blob amplitude relative to the 99th percentile (default: 0.6 1.2)")
     args = parser.parse_args()
+
+    protected_domain_keys = explicit_domain_keys(sys.argv[1:])
+    if args.randomize_domain and protected_domain_keys:
+        print(
+            "Explicit flags win over --randomize_domain for: "
+            + ", ".join(sorted(protected_domain_keys)),
+            flush=True,
+        )
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -534,6 +562,7 @@ def main():
             domain_ranges=domain_ranges,
             randomization_strength=args.randomization_strength,
             randomization_p_extreme=args.randomization_p_extreme,
+            protected_domain_keys=protected_domain_keys,
             fiber_fraction_range=None if args.fiber_fraction_range is None else tuple(args.fiber_fraction_range),
             label_decoupling=args.label_decoupling,
             visible_fiber_fraction_range=tuple(args.visible_fiber_fraction_range),

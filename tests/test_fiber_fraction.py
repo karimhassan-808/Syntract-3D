@@ -1,4 +1,9 @@
-"""Tests for A3 (variable fiber count) and A4 (sparse signal, full label)."""
+"""Tests for A3 (variable fiber count) and A4 (sparse signal, full label).
+
+These tests compare renders against a reference rendered in the same process,
+never against the machine-specific golden file. That keeps them valid on
+machines without Cornucopia, where the default render path differs.
+"""
 
 import numpy as np
 
@@ -42,37 +47,39 @@ def test_same_subset_used_for_image_and_mask_under_a3():
 
 
 def test_a3_mask_is_a_subset_of_the_full_mask():
-    from tests.golden.make_baseline import BASELINE_PATH, render_case
+    from tests.golden.make_baseline import render_case
 
-    baseline = np.load(BASELINE_PATH)
+    _, full_mask = render_case()
     _, mask_a3 = render_case(fiber_fraction_range=(0.4, 0.4))
     assert np.count_nonzero(mask_a3) > 0
-    assert np.all(mask_a3[baseline["mask"] == 0] == 0)
+    assert np.all(mask_a3[full_mask == 0] == 0)
 
 
 def test_a4_fraction_one_equals_a4_off():
-    from tests.golden.make_baseline import BASELINE_PATH, render_case
+    from tests.golden.make_baseline import render_case
 
-    baseline = np.load(BASELINE_PATH)
+    # Reference rendered in this process, not the golden file: without
+    # Cornucopia the golden file is not comparable.
+    image_off, mask_off = render_case()
     image, mask = render_case(
         label_decoupling=True,
         visible_fiber_fraction_range=(1.0, 1.0),
     )
-    np.testing.assert_array_equal(image, baseline["image"])
-    np.testing.assert_array_equal(mask, baseline["mask"])
+    np.testing.assert_array_equal(image, image_off)
+    np.testing.assert_array_equal(mask, mask_off)
 
 
 def test_a4_sparse_image_keeps_full_mask():
-    from tests.golden.make_baseline import BASELINE_PATH, render_case
+    from tests.golden.make_baseline import render_case
 
-    baseline = np.load(BASELINE_PATH)
+    image_off, mask_off = render_case()
     image, mask = render_case(
         label_decoupling=True,
         visible_fiber_fraction_range=(0.5, 0.5),
     )
-    np.testing.assert_array_equal(mask, baseline["mask"])
-    assert not np.array_equal(image, baseline["image"])
-    assert np.count_nonzero(image > 40.0) < np.count_nonzero(baseline["image"] > 40.0)
+    np.testing.assert_array_equal(mask, mask_off)
+    assert not np.array_equal(image, image_off)
+    assert np.count_nonzero(image > 40.0) < np.count_nonzero(image_off > 40.0)
 
 
 def test_deterministic_by_seed():

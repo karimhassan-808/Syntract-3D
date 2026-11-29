@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import zlib
 from dataclasses import dataclass, replace
 from typing import Dict, Mapping, Optional
 
@@ -52,7 +53,9 @@ DEFAULT_RANGES: Dict[str, ParamRange] = {
     # Acquisition / noise.
     "poisson_gain": ParamRange(70.0, 110.0, log=True, floor=20.0, ceil=400.0),
     "banding_strength": ParamRange(0.25, 0.45, floor=0.0, ceil=1.0),
-    "granular_noise_strength": ParamRange(1.1, 1.9, floor=0.0, ceil=3.0),
+    # Ceiling kept at 2.3: the project notes say pushing grain past ~2.5 hurt
+    # synthetic learnability, so even extreme draws stay below that.
+    "granular_noise_strength": ParamRange(1.1, 1.9, floor=0.0, ceil=2.3),
     # Tissue appearance.
     "gamma": ParamRange(2.0, 2.5, floor=1.0, ceil=4.0),
     "texture_intensity": ParamRange(0.012, 0.028, floor=0.0, ceil=0.1),
@@ -84,6 +87,58 @@ FIBER_CONTRAST_FLOORS = {
 }
 
 _CELL_RADIUS_KEYS = ("cell_blob_radius_min", "cell_blob_radius_max")
+
+
+# A2 keys that can also be set explicitly on the command line. Explicitly
+# passed flags win over randomised values, so `--randomize_domain` never
+# silently overrides a deliberate choice (e.g. `--injection_blob_prob 1.0`).
+DOMAIN_CLI_TO_KEYS = {
+    "--poisson_gain": ("poisson_gain",),
+    "--banding_strength": ("banding_strength",),
+    "--granular_noise_strength": ("granular_noise_strength",),
+    "--cell_blob_count": ("cell_blob_count",),
+    "--cell_blob_intensity": ("cell_blob_intensity",),
+    "--cell_blob_radius_min": ("cell_blob_radius_min",),
+    "--cell_blob_radius_max": ("cell_blob_radius_max",),
+    "--fiber_intensity_min": ("fiber_intensity_min",),
+    "--fiber_intensity_max": ("fiber_intensity_max",),
+    "--fiber_brightness_variation": ("fiber_brightness_variation",),
+    "--fiber_segment_brightness_variation": ("fiber_segment_brightness_variation",),
+    "--fiber_opacity": ("fiber_opacity",),
+    "--fiber_target_intensity": ("fiber_target_intensity",),
+    "--injection_blob_prob": ("injection_blob_prob",),
+}
+
+
+def explicit_domain_keys(argv) -> set:
+    """Return the A2 keys whose CLI flag appears in ``argv``.
+
+    Handles both ``--flag value`` and ``--flag=value`` forms.
+    """
+    keys = set()
+    for token in argv:
+        if not token.startswith("--"):
+            continue
+        option = token.split("=", 1)[0]
+        keys.update(DOMAIN_CLI_TO_KEYS.get(option, ()))
+    return keys
+
+
+def filter_protected_overrides(overrides: Mapping, protected_keys) -> Dict:
+    """Drop sampled overrides for knobs the user set explicitly."""
+    if not protected_keys:
+        return dict(overrides)
+    return {key: value for key, value in overrides.items() if key not in protected_keys}
+
+
+def per_patch_seed(trk_stem: str, patch_idx: int) -> int:
+    """Stable per-TRK, per-patch seed in the range ``np.random.seed`` accepts.
+
+    Patch indices restart for every TRK, so a bare index makes patch ``k`` in
+    different TRKs share the same draws. Hashing the TRK stem prevents that.
+    """
+    trk_id = zlib.crc32(str(trk_stem).encode("utf-8"))
+    return int(np.random.SeedSequence([trk_id, int(patch_idx)]).generate_state(1)[0])
 
 
 def _range_from_mapping(name: str, base: ParamRange, values: Mapping) -> ParamRange:
@@ -228,5 +283,17 @@ def apply_overrides(kwargs: Mapping, overrides: Mapping) -> Dict:
         current = result.get("cell_blob_radius_range", (1.5, 4.0))
         low = float(radius_low) if radius_low is not None else float(current[0])
         high = float(radius_high) if radius_high is not None else float(current[1])
+        if high < low:
+            if radius_low is None:
+                # The max was sampled below the explicit/default min.
+                high = low
+            elif radius_high is None:
+                # The min was sampled above the explicit/default max.
+                low = high
+            else:
+                low, high = high, low
+            logger.debug(
+                "cell_blob_radius_max (%.6g) < min (%.6g); clamped", high, low
+            )
         result["cell_blob_radius_range"] = (low, high)
     return result

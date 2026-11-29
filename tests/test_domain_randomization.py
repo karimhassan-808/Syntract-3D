@@ -60,6 +60,13 @@ def test_p_extreme_never_exceeds_ceil_or_floor():
                 assert sample[name] <= pr.ceil, (name, sample[name], pr.ceil)
 
 
+def test_granular_noise_never_exceeds_learnability_ceiling():
+    # Project notes: grain past ~2.5 hurt synthetic learnability. Even an
+    # extreme draw must stay below that.
+    for sample in _sample_many(seed=5, strength=20.0, p_extreme=1.0):
+        assert sample["granular_noise_strength"] <= 2.3
+
+
 def test_json_override_loads(tmp_path):
     path = tmp_path / "ranges.json"
     path.write_text(
