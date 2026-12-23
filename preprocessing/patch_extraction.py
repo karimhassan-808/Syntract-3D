@@ -413,69 +413,114 @@ def filter_streamlines_to_patch_ras(streamlines: List[np.ndarray],
         overlaps = np.all(maxs >= ras_min, axis=1) & np.all(mins <= ras_max, axis=1)
         candidate_indices = np.where(overlaps)[0]
 
-    for idx in candidate_indices:
-        streamline = streamlines[idx]
+    thin_axes = [dim for dim in range(3) if target_patch_size[dim] == 1]
+    non_thin_axes = [dim for dim in range(3) if dim not in thin_axes]
+    densify_min = np.array(ras_min, dtype=np.float64, copy=True)
+    densify_max = np.array(ras_max, dtype=np.float64, copy=True)
+    for dim in thin_axes:
+        densify_min[dim] = -np.inf
+        densify_max[dim] = np.inf
+
+    def _runs_from_indices(indices):
+        if len(indices) == 0:
+            return []
+        split_at = np.where(np.diff(indices) != 1)[0] + 1
+        return [run for run in np.split(indices, split_at) if len(run) >= 2]
+
+    def _extract_runs(points):
+        if len(points) < 2:
+            return []
+        within_all = np.all((points >= ras_min) & (points <= ras_max), axis=1)
+        if not np.any(within_all):
+            return []
+        if thin_axes:
+            # Span from the first to last point in the slab on all axes, keep
+            # points inside the non-thin axes, and let the thin coordinate be
+            # clamped later. In-plane excursions split the fiber into runs.
+            all_indices = np.where(within_all)[0]
+            first, last = all_indices[0], all_indices[-1]
+            interval_idx = np.arange(first, last + 1)
+            if non_thin_axes:
+                interval_pts = points[first:last + 1]
+                within_non_thin = np.all(
+                    (interval_pts[:, non_thin_axes] >= ras_min[non_thin_axes]) &
+                    (interval_pts[:, non_thin_axes] <= ras_max[non_thin_axes]),
+                    axis=1,
+                )
+                kept_indices = interval_idx[within_non_thin]
+            else:
+                kept_indices = interval_idx
+        else:
+            kept_indices = np.where(within_all)[0]
+        return [points[run] for run in _runs_from_indices(kept_indices)]
+
+    def _candidate_point_groups(streamline):
         # Lazy per-streamline densification: only resample the segments that
         # actually touch this patch's RAS bbox. Cheap because only ~tens of
         # streamlines clear the bounds check per patch.
         if densify_step_mm is not None and densify_step_mm > 0 and len(streamline) >= 2:
-            streamline = _densify_segment_for_patch(streamline, ras_min, ras_max, densify_step_mm)
-            if len(streamline) < 2:
-                continue
-        # Check if streamline intersects patch
-        within_bbox = np.all((streamline >= ras_min) & (streamline <= ras_max), axis=1)
-        
-        if not np.any(within_bbox):
-            continue
-        
-        # Keep only points genuinely inside the patch. Do not include outside
-        # context points and clip them onto the patch boundary: that creates
-        # artificial border-aligned fiber blocks in rendered patches.
-        intersect_indices = np.where(within_bbox)[0]
-        if len(intersect_indices) == 0:
-            continue
-        
-        if np.all(within_bbox):
-            clipped_streamline = streamline
-        else:
-            clipped_streamline = streamline[intersect_indices]
-        
-        # Convert to patch voxel coordinates
-        streamline_vox = nib.affines.apply_affine(patch_affine_inv, clipped_streamline)
-        
-        # === STRICT ZERO-TOLERANCE BOUNDS ENFORCEMENT ===
-        # Clip ALL coordinates to be strictly within [0, patch_size) with NO exceptions
-        
-        # Apply strict coordinate clipping for each dimension with appropriate epsilon
-        for dim in range(3):
-            # Use larger epsilon for thin slices to handle floating point precision
-            if target_patch_size[dim] == 1:
-                max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for thin slices
-            else:
-                max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for all dimensions
-            streamline_vox[:, dim] = np.clip(streamline_vox[:, dim], 0.0, max_val)
-        
-        # Double-check: remove any points that somehow still escape bounds
-        valid_mask = np.all(
-            (streamline_vox >= 0) & 
-            (streamline_vox < np.array(target_patch_size)), 
-            axis=1
-        )
-        
-        if np.any(valid_mask):
-            valid_streamline = streamline_vox[valid_mask]
-            
-            # FINAL SAFETY CHECK: Force all coordinates to be strictly within bounds
-            for dim in range(3):
-                if target_patch_size[dim] == 1:
-                    max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for thin slices
-                else:
-                    max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for all dimensions
-                valid_streamline[:, dim] = np.clip(valid_streamline[:, dim], 0.0, max_val)
-            
-            if len(valid_streamline) >= 2:  # Minimum 2 points for line segment
-                patch_streamlines.append(valid_streamline.astype(np.float32))
-    
+            p0 = streamline[:-1]
+            p1 = streamline[1:]
+            seg_min = np.minimum(p0, p1)
+            seg_max = np.maximum(p0, p1)
+            touch = np.all(seg_max >= densify_min, axis=1) & np.all(seg_min <= densify_max, axis=1)
+            touch_idx = np.where(touch)[0]
+            if len(touch_idx) == 0:
+                return []
+            # Densify contiguous runs of touching segments separately so
+            # non-adjacent runs are never concatenated across a gap.
+            split_at = np.where(np.diff(touch_idx) != 1)[0] + 1
+            group_bounds = zip(np.r_[0, split_at], np.r_[split_at, len(touch_idx)])
+            groups = []
+            for start, end in group_bounds:
+                seg_start = int(touch_idx[start])
+                seg_end = int(touch_idx[end - 1])
+                sub = streamline[seg_start:seg_end + 2]
+                densified = _densify_segment_for_patch(sub, densify_min, densify_max, densify_step_mm)
+                if len(densified) >= 2:
+                    groups.append(densified)
+            return groups
+        return [streamline]
+
+    for idx in candidate_indices:
+        for point_group in _candidate_point_groups(streamlines[idx]):
+            for clipped_streamline in _extract_runs(point_group):
+                # Convert to patch voxel coordinates
+                streamline_vox = nib.affines.apply_affine(patch_affine_inv, clipped_streamline)
+
+                # === STRICT ZERO-TOLERANCE BOUNDS ENFORCEMENT ===
+                # Clip ALL coordinates to be strictly within [0, patch_size) with NO exceptions
+
+                # Apply strict coordinate clipping for each dimension with appropriate epsilon
+                for dim in range(3):
+                    # Use larger epsilon for thin slices to handle floating point precision
+                    if target_patch_size[dim] == 1:
+                        max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for thin slices
+                    else:
+                        max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for all dimensions
+                    streamline_vox[:, dim] = np.clip(streamline_vox[:, dim], 0.0, max_val)
+
+                # Double-check: remove any points that somehow still escape bounds
+                valid_mask = np.all(
+                    (streamline_vox >= 0) &
+                    (streamline_vox < np.array(target_patch_size)),
+                    axis=1
+                )
+
+                if np.any(valid_mask):
+                    valid_streamline = streamline_vox[valid_mask]
+
+                    # FINAL SAFETY CHECK: Force all coordinates to be strictly within bounds
+                    for dim in range(3):
+                        if target_patch_size[dim] == 1:
+                            max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for thin slices
+                        else:
+                            max_val = target_patch_size[dim] - 1e-3  # 0.001 margin for all dimensions
+                        valid_streamline[:, dim] = np.clip(valid_streamline[:, dim], 0.0, max_val)
+
+                    if len(valid_streamline) >= 2:  # Minimum 2 points for line segment
+                        patch_streamlines.append(valid_streamline.astype(np.float32))
+
     return patch_streamlines
 
 
