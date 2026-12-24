@@ -275,8 +275,7 @@ def synthesize_patch_region(original_mri_path: str,
     
     # Ensure bounds are within volume
     vox_min = np.maximum(vox_min, 0)
-    vox_max = np.minimum(vox_max, original_data.shape[:3])
-    
+    vox_max = np.minimum(vox_max + 1, original_data.shape[:3])    
     # Extract patch data
     patch_data = np.asanyarray(original_data[
         vox_min[0]:vox_max[0],
